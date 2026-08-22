@@ -1,0 +1,1226 @@
+import asyncio
+import logging
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pdfplumber
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import Message
+from google import genai
+from google.genai import types
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# You can change this to another model available in your
+# Gemini free tier.
+GEMINI_MODEL = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.1-flash-lite"
+)
+
+MAX_PDF_SIZE_MB = int(os.getenv("MAX_PDF_SIZE_MB", "20"))
+
+# Maximum amount of PDF text sent to Gemini in one request.
+# This prevents huge PDFs from exceeding context/rate limits.
+MAX_CONTEXT_CHARS = int(
+    os.getenv("MAX_CONTEXT_CHARS", "60000")
+)
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is missing.")
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
+
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+
+logger = logging.getLogger("telegram-pdf-gemini-bot")
+
+
+# ============================================================
+# GEMINI CLIENT
+# ============================================================
+
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+# ============================================================
+# TELEGRAM BOT
+# ============================================================
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+
+# ============================================================
+# USER PDF STORAGE
+#
+# In-memory storage is intentional:
+# - No database required.
+# - Works on Render/Hugging Face.
+#
+# Important:
+# A restart clears uploaded PDFs.
+# ============================================================
+
+user_documents: Dict[int, Dict] = {}
+
+
+# ============================================================
+# LANGUAGE DETECTION
+# ============================================================
+
+LANGUAGE_ALIASES = {
+    "sinhala": "Sinhala",
+    "sinhalese": "Sinhala",
+    "සිංහල": "Sinhala",
+
+    "tamil": "Tamil",
+    "தமிழ்": "Tamil",
+
+    "english": "English",
+
+    "japanese": "Japanese",
+    "日本語": "Japanese",
+
+    "korean": "Korean",
+    "한국어": "Korean",
+
+    "chinese": "Chinese",
+    "中文": "Chinese",
+
+    "french": "French",
+    "français": "French",
+
+    "german": "German",
+    "deutsch": "German",
+
+    "spanish": "Spanish",
+    "español": "Spanish",
+
+    "italian": "Italian",
+
+    "portuguese": "Portuguese",
+
+    "hindi": "Hindi",
+    "हिन्दी": "Hindi",
+
+    "arabic": "Arabic",
+    "العربية": "Arabic",
+
+    "malayalam": "Malayalam",
+    "മലയാളം": "Malayalam",
+
+    "telugu": "Telugu",
+    "తెలుగు": "Telugu",
+
+    "bengali": "Bengali",
+    "বাংলা": "Bengali",
+
+    "russian": "Russian",
+    "русский": "Russian",
+}
+
+
+# ============================================================
+# BASIC HELPERS
+# ============================================================
+
+def normalize_text(text: Optional[str]) -> str:
+    if not text:
+        return ""
+
+    # Normalize excessive whitespace while preserving paragraphs.
+    text = text.replace("\r\n", "\n")
+    text = text.replace("\r", "\n")
+
+    lines = []
+
+    for line in text.split("\n"):
+        line = re.sub(r"[ \t]+", " ", line).strip()
+
+        if line:
+            lines.append(line)
+
+    return "\n".join(lines)
+
+
+def extract_url(text: str) -> Optional[str]:
+    """
+    Extract the first HTTP/HTTPS URL from a Telegram message.
+    """
+    if not text:
+        return None
+
+    match = re.search(
+        r"https?://[^\s<>]+",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
+        return None
+
+    url = match.group(0).rstrip(".,!?)]}")
+    return url
+
+
+def detect_language_request(text: str) -> Optional[str]:
+    """
+    Examples:
+
+        translate to Sinhala
+        translate this into Tamil
+        in Japanese
+        translate page 5 to Sinhala
+    """
+
+    lower = text.lower()
+
+    patterns = [
+        r"translate\s+(?:this\s+)?(?:to|into)\s+([a-zA-Z\u0080-\uFFFF]+)",
+        r"translation\s+(?:to|into)\s+([a-zA-Z\u0080-\uFFFF]+)",
+        r"in\s+([a-zA-Z\u0080-\uFFFF]+)",
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+
+        if not match:
+            continue
+
+        language_raw = match.group(1).strip().lower()
+
+        if language_raw in LANGUAGE_ALIASES:
+            return LANGUAGE_ALIASES[language_raw]
+
+    # Direct language names anywhere in the request.
+    for alias, language in LANGUAGE_ALIASES.items():
+        if alias in lower:
+            if "translate" in lower or "translation" in lower:
+                return language
+
+    return None
+
+
+def extract_page_number(text: str) -> Optional[int]:
+    """
+    Detect:
+
+        summarize page 5
+        summarise page 10
+        page 7 summary
+        translate page 3 to Sinhala
+    """
+
+    patterns = [
+        r"\bpage\s+(\d+)\b",
+        r"\bp\.\s*(\d+)\b",
+    ]
+
+    for pattern in patterns:
+        match = re.search(
+            pattern,
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def is_page_summary_request(text: str) -> bool:
+    lower = text.lower()
+
+    summary_words = [
+        "summarize",
+        "summarise",
+        "summary",
+        "briefly explain",
+        "give me a summary",
+    ]
+
+    return (
+        extract_page_number(text) is not None
+        and any(word in lower for word in summary_words)
+    )
+
+
+def is_translation_request(text: str) -> bool:
+    lower = text.lower()
+
+    return (
+        "translate" in lower
+        or "translation" in lower
+        or "translate this" in lower
+    )
+
+
+def is_pdf_question(text: str) -> bool:
+    lower = text.lower()
+
+    question_words = [
+        "?",
+        "what",
+        "who",
+        "when",
+        "where",
+        "why",
+        "how",
+        "which",
+        "explain",
+        "find",
+        "tell me",
+    ]
+
+    return any(word in lower for word in question_words)
+
+
+# ============================================================
+# GEMINI CALL
+# ============================================================
+
+async def ask_gemini(
+    prompt: str,
+    temperature: float = 0.2,
+) -> str:
+    """
+    google-genai SDK is synchronous in many environments,
+    so run it in a worker thread to avoid blocking aiogram's
+    event loop.
+    """
+
+    def _call():
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+            ),
+        )
+
+        return response.text or ""
+
+    result = await asyncio.to_thread(_call)
+
+    return result.strip()
+
+
+# ============================================================
+# PDF EXTRACTION
+# ============================================================
+
+def extract_pdf_pages(pdf_path: str) -> List[str]:
+    """
+    Extract text page-by-page.
+
+    Returns:
+        [
+            "text of page 1",
+            "text of page 2",
+            ...
+        ]
+    """
+
+    pages = []
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page_number, page in enumerate(pdf.pages, start=1):
+            try:
+                text = page.extract_text() or ""
+            except Exception as exc:
+                logger.exception(
+                    "Could not extract page %s: %s",
+                    page_number,
+                    exc,
+                )
+                text = ""
+
+            text = normalize_text(text)
+            pages.append(text)
+
+    return pages
+
+
+# ============================================================
+# PDF CONTEXT
+# ============================================================
+
+def build_numbered_pdf_context(
+    pages: List[str],
+    max_chars: int = MAX_CONTEXT_CHARS,
+) -> str:
+    """
+    Create a context containing page numbers.
+
+    Example:
+
+        [PAGE 1]
+        ...
+        [PAGE 2]
+        ...
+
+    This allows Gemini to reference exact pages.
+    """
+
+    chunks = []
+    total_chars = 0
+
+    for page_number, text in enumerate(pages, start=1):
+        if not text:
+            continue
+
+        chunk = f"\n[PAGE {page_number}]\n{text}\n"
+
+        if total_chars + len(chunk) > max_chars:
+            break
+
+        chunks.append(chunk)
+        total_chars += len(chunk)
+
+    return "\n".join(chunks)
+
+
+# ============================================================
+# PDF PAGE LOOKUP
+# ============================================================
+
+def get_page_text(
+    pages: List[str],
+    page_number: int,
+) -> Optional[str]:
+
+    if page_number < 1:
+        return None
+
+    if page_number > len(pages):
+        return None
+
+    text = pages[page_number - 1]
+
+    if not text:
+        return None
+
+    return text
+
+
+# ============================================================
+# FIND RELEVANT PAGES
+# ============================================================
+
+async def find_relevant_pages(
+    question: str,
+    pages: List[str],
+) -> List[int]:
+    """
+    Ask Gemini to identify the most relevant page numbers.
+
+    We send numbered page excerpts so the model can return
+    page numbers grounded in the PDF.
+    """
+
+    context = build_numbered_pdf_context(pages)
+
+    if not context:
+        return []
+
+    prompt = f"""
+You are analyzing a PDF.
+
+Your task is to identify which pages contain information
+that directly answers the user's question.
+
+USER QUESTION:
+{question}
+
+PDF TEXT:
+{context}
+
+Return ONLY a comma-separated list of page numbers.
+
+Examples:
+2
+2, 5
+1, 4, 7
+
+Do not invent page numbers.
+Only return page numbers explicitly present in the PDF context.
+If the answer cannot be found, return:
+NOT_FOUND
+"""
+
+    answer = await ask_gemini(prompt)
+
+    if "NOT_FOUND" in answer.upper():
+        return []
+
+    numbers = []
+
+    for number in re.findall(r"\b\d+\b", answer):
+        page_number = int(number)
+
+        if 1 <= page_number <= len(pages):
+            if page_number not in numbers:
+                numbers.append(page_number)
+
+    return numbers
+
+
+# ============================================================
+# ANSWER PDF QUESTION
+# ============================================================
+
+async def answer_pdf_question(
+    question: str,
+    pages: List[str],
+) -> str:
+
+    relevant_pages = await find_relevant_pages(
+        question,
+        pages,
+    )
+
+    if not relevant_pages:
+        return (
+            "I couldn't find information that answers "
+            "your question in the uploaded PDF."
+        )
+
+    # Build context only from the identified pages.
+    context_parts = []
+
+    for page_number in relevant_pages:
+        page_text = get_page_text(
+            pages,
+            page_number,
+        )
+
+        if page_text:
+            context_parts.append(
+                f"[PAGE {page_number}]\n{page_text}"
+            )
+
+    context = "\n\n".join(context_parts)
+
+    prompt = f"""
+You are a document question-answering assistant.
+
+Answer the user's question using ONLY the supplied PDF
+pages.
+
+USER QUESTION:
+{question}
+
+RELEVANT PDF PAGES:
+{context}
+
+Requirements:
+
+1. Give a clear, accurate answer.
+2. Do not invent information.
+3. If the answer is uncertain, say so.
+4. At the end, explicitly state the page number(s)
+   containing the information.
+5. Format the ending exactly like:
+
+Source page(s): Page X
+
+or:
+
+Source page(s): Pages X, Y
+
+Keep the answer reasonably concise.
+"""
+
+    answer = await ask_gemini(prompt)
+
+    # Safety: ensure the page numbers are visible even if
+    # Gemini forgets to include them.
+    page_label = ", ".join(
+        str(number)
+        for number in relevant_pages
+    )
+
+    if "Source page" not in answer:
+        answer += (
+            f"\n\nSource page(s): "
+            f"{'Page' if len(relevant_pages) == 1 else 'Pages'} "
+            f"{page_label}"
+        )
+
+    return answer
+
+
+# ============================================================
+# SUMMARIZE ONE PAGE
+# ============================================================
+
+async def summarize_page(
+    page_number: int,
+    page_text: str,
+) -> str:
+
+    prompt = f"""
+Summarize ONLY the following PDF page.
+
+Page number:
+{page_number}
+
+PAGE TEXT:
+{page_text}
+
+Requirements:
+
+- Do not use information from other pages.
+- Do not invent information.
+- Produce a concise bulleted summary.
+- Include the important facts, names, dates, numbers,
+  conclusions, and definitions when present.
+- Do not reproduce the entire page.
+
+Format:
+
+• Point 1
+• Point 2
+• Point 3
+"""
+
+    return await ask_gemini(prompt)
+
+
+# ============================================================
+# TRANSLATION
+# ============================================================
+
+async def translate_text(
+    text: str,
+    target_language: str,
+) -> str:
+
+    prompt = f"""
+Translate the following text into {target_language}.
+
+Requirements:
+
+- Preserve the meaning exactly.
+- Do not summarize.
+- Do not add explanations.
+- Preserve names, numbers, dates, formulas, and technical
+  terminology where appropriate.
+- Preserve paragraph structure where practical.
+
+TEXT:
+{text}
+"""
+
+    return await ask_gemini(
+        prompt,
+        temperature=0.1,
+    )
+
+
+# ============================================================
+# SUMMARIZE URL
+# ============================================================
+
+async def summarize_url(
+    url: str,
+    user_request: str,
+) -> str:
+
+    """
+    Gemini can be instructed to use the supplied URL.
+
+    Note:
+    URL access depends on the selected Gemini model/API
+    capabilities and the accessibility of the website.
+
+    For a page that blocks automated access, the bot cannot
+    magically retrieve content that Gemini cannot access.
+    """
+
+    prompt = f"""
+Analyze the web page at this URL:
+
+{url}
+
+User request:
+{user_request}
+
+Task:
+Provide a useful summary of the linked content.
+
+Requirements:
+
+- Focus on the actual content of the URL.
+- Do not invent facts.
+- If the URL cannot be accessed, clearly say that.
+- If it is a YouTube video, summarize the available video/page
+  information and transcript information if accessible.
+- If it is an ordinary website, summarize the page.
+- Use concise headings and bullet points where useful.
+
+URL:
+{url}
+"""
+
+    return await ask_gemini(prompt)
+
+
+# ============================================================
+# START COMMAND
+# ============================================================
+
+@dp.message(CommandStart())
+async def start_handler(message: Message):
+    await message.answer(
+        "👋 Hello!\n\n"
+        "I can help you analyze PDFs and web links using Gemini.\n\n"
+        "📄 PDF features:\n"
+        "• Upload a PDF and ask a question\n"
+        "• I will identify the relevant page number\n"
+        "• Ask: summarize page 5\n"
+        "• Ask: translate page 5 to Sinhala\n"
+        "• Ask: translate this PDF content to Tamil\n\n"
+        "🌐 Web features:\n"
+        "• Send a YouTube URL\n"
+        "• Send a website URL\n"
+        "• I will try to summarize it\n\n"
+        "Example:\n"
+        "What is the main conclusion of this PDF?\n\n"
+        "Example:\n"
+        "summarize page 5\n\n"
+        "Example:\n"
+        "translate page 5 to Sinhala"
+    )
+
+
+# ============================================================
+# HELP COMMAND
+# ============================================================
+
+@dp.message(Command("help"))
+async def help_handler(message: Message):
+    await message.answer(
+        "📚 PDF Assistant\n\n"
+        "1. Upload a PDF.\n"
+        "2. Ask a question.\n"
+        "3. I'll find the relevant page and answer.\n\n"
+        "Examples:\n\n"
+        "• What is the purpose of this document?\n"
+        "• Where does it discuss climate change?\n"
+        "• Who is the author?\n"
+        "• summarize page 5\n"
+        "• translate page 5 to Sinhala\n"
+        "• translate this page to Tamil\n\n"
+        "🌐 You can also send a YouTube or website URL."
+    )
+
+
+# ============================================================
+# PDF DOCUMENT HANDLER
+# ============================================================
+
+@dp.message(F.document)
+async def pdf_handler(message: Message):
+    document = message.document
+
+    if not document:
+        return
+
+    filename = document.file_name or "document.pdf"
+
+    # Check extension.
+    if not filename.lower().endswith(".pdf"):
+        await message.answer(
+            "❌ Please upload a PDF file."
+        )
+        return
+
+    # Check size.
+    if document.file_size:
+        max_bytes = MAX_PDF_SIZE_MB * 1024 * 1024
+
+        if document.file_size > max_bytes:
+            await message.answer(
+                f"❌ PDF is too large.\n\n"
+                f"Maximum allowed size: "
+                f"{MAX_PDF_SIZE_MB} MB."
+            )
+            return
+
+    await message.answer(
+        "📥 PDF received.\n"
+        "Extracting the text page by page..."
+    )
+
+    temp_dir = tempfile.mkdtemp(
+        prefix="telegram_pdf_"
+    )
+
+    pdf_path = os.path.join(
+        temp_dir,
+        "document.pdf",
+    )
+
+    try:
+        # Download from Telegram.
+        telegram_file = await bot.get_file(
+            document.file_id
+        )
+
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=pdf_path,
+        )
+
+        # Extract PDF.
+        pages = await asyncio.to_thread(
+            extract_pdf_pages,
+            pdf_path,
+        )
+
+        if not pages:
+            await message.answer(
+                "❌ I couldn't read this PDF."
+            )
+            return
+
+        non_empty_pages = sum(
+            bool(page.strip())
+            for page in pages
+        )
+
+        if non_empty_pages == 0:
+            await message.answer(
+                "⚠️ I couldn't extract text from this PDF.\n\n"
+                "It may be a scanned/image-only PDF. "
+                "This version uses pdfplumber and does not "
+                "include OCR."
+            )
+            return
+
+        # Store user's PDF in memory.
+        user_documents[message.from_user.id] = {
+            "filename": filename,
+            "pages": pages,
+            "page_count": len(pages),
+        }
+
+        await message.answer(
+            f"✅ PDF processed successfully!\n\n"
+            f"📄 File: {filename}\n"
+            f"📑 Pages: {len(pages)}\n"
+            f"📝 Pages with extracted text: {non_empty_pages}\n\n"
+            f"Now ask me a question about the PDF."
+        )
+
+    except Exception as exc:
+        logger.exception(
+            "PDF processing failed: %s",
+            exc,
+        )
+
+        await message.answer(
+            "❌ Something went wrong while processing "
+            "the PDF. Please try another file."
+        )
+
+    finally:
+        shutil.rmtree(
+            temp_dir,
+            ignore_errors=True,
+        )
+
+
+# ============================================================
+# TEXT MESSAGE HANDLER
+# ============================================================
+
+@dp.message(F.text)
+async def text_handler(message: Message):
+    text = message.text.strip()
+
+    if not text:
+        return
+
+    user_id = message.from_user.id
+
+    # --------------------------------------------------------
+    # 1. URL HANDLING
+    # --------------------------------------------------------
+
+    url = extract_url(text)
+
+    if url:
+        await message.answer(
+            "🌐 I found a URL.\n"
+            "Analyzing it with Gemini..."
+        )
+
+        try:
+            result = await summarize_url(
+                url=url,
+                user_request=text,
+            )
+
+            if not result:
+                result = (
+                    "I couldn't generate a summary "
+                    "for this URL."
+                )
+
+            # Telegram has a message length limit.
+            await send_long_message(
+                message,
+                result,
+            )
+
+        except Exception as exc:
+            logger.exception(
+                "URL processing failed: %s",
+                exc,
+            )
+
+            await message.answer(
+                "❌ I couldn't analyze that URL.\n\n"
+                "The website may block access, require "
+                "login, or otherwise not expose its content."
+            )
+
+        return
+
+    # --------------------------------------------------------
+    # 2. CHECK WHETHER USER HAS UPLOADED A PDF
+    # --------------------------------------------------------
+
+    document = user_documents.get(user_id)
+
+    if not document:
+        await message.answer(
+            "📄 Please upload a PDF first, or send me a "
+            "YouTube/website URL.\n\n"
+            "Use /help for examples."
+        )
+        return
+
+    pages = document["pages"]
+    page_count = document["page_count"]
+
+    # --------------------------------------------------------
+    # 3. SPECIFIC PAGE REQUEST
+    # --------------------------------------------------------
+
+    page_number = extract_page_number(text)
+
+    if page_number is not None:
+
+        if page_number < 1 or page_number > page_count:
+            await message.answer(
+                f"❌ Page {page_number} does not exist.\n\n"
+                f"This PDF has {page_count} pages."
+            )
+            return
+
+        page_text = get_page_text(
+            pages,
+            page_number,
+        )
+
+        if not page_text:
+            await message.answer(
+                f"⚠️ Page {page_number} contains no "
+                f"extractable text."
+            )
+            return
+
+        # ----------------------------------------------------
+        # 3A. PAGE TRANSLATION
+        # ----------------------------------------------------
+
+        target_language = detect_language_request(
+            text
+        )
+
+        if is_translation_request(text) and target_language:
+            await message.answer(
+                f"🌍 Translating page {page_number} "
+                f"to {target_language}..."
+            )
+
+            # Avoid massive single requests.
+            translation_text = page_text[
+                :MAX_CONTEXT_CHARS
+            ]
+
+            try:
+                result = await translate_text(
+                    translation_text,
+                    target_language,
+                )
+
+                await send_long_message(
+                    message,
+                    (
+                        f"🌍 Translation of page "
+                        f"{page_number} to "
+                        f"{target_language}:\n\n"
+                        f"{result}"
+                    ),
+                )
+
+            except Exception:
+                logger.exception(
+                    "Translation failed"
+                )
+
+                await message.answer(
+                    "❌ Translation failed. "
+                    "Please try again."
+                )
+
+            return
+
+        # ----------------------------------------------------
+        # 3B. PAGE SUMMARY
+        # ----------------------------------------------------
+
+        if is_page_summary_request(text):
+            await message.answer(
+                f"📄 Summarizing page {page_number}..."
+            )
+
+            try:
+                result = await summarize_page(
+                    page_number,
+                    page_text,
+                )
+
+                await send_long_message(
+                    message,
+                    (
+                        f"📄 Page {page_number} summary:\n\n"
+                        f"{result}"
+                    ),
+                )
+
+            except Exception:
+                logger.exception(
+                    "Page summary failed"
+                )
+
+                await message.answer(
+                    "❌ I couldn't summarize that page."
+                )
+
+            return
+
+    # --------------------------------------------------------
+    # 4. GENERAL PDF TRANSLATION
+    # --------------------------------------------------------
+
+    target_language = detect_language_request(text)
+
+    if is_translation_request(text) and target_language:
+
+        await message.answer(
+            f"🌍 Translating the available PDF content "
+            f"to {target_language}..."
+        )
+
+        # To keep free-tier usage manageable, translate
+        # the first MAX_CONTEXT_CHARS characters.
+        #
+        # For large documents, users can request individual
+        # pages instead:
+        #
+        # "translate page 5 to Sinhala"
+        #
+        context = build_numbered_pdf_context(
+            pages,
+            MAX_CONTEXT_CHARS,
+        )
+
+        if not context:
+            await message.answer(
+                "❌ No extractable text was found."
+            )
+            return
+
+        try:
+            result = await translate_text(
+                context,
+                target_language,
+            )
+
+            await send_long_message(
+                message,
+                (
+                    f"🌍 Translation to "
+                    f"{target_language}:\n\n"
+                    f"{result}"
+                ),
+            )
+
+        except Exception:
+            logger.exception(
+                "PDF translation failed"
+            )
+
+            await message.answer(
+                "❌ Translation failed. "
+                "Please try again."
+            )
+
+        return
+
+    # --------------------------------------------------------
+    # 5. GENERAL PDF QUESTION
+    # --------------------------------------------------------
+
+    if is_pdf_question(text):
+
+        await message.answer(
+            "🔎 Searching the PDF page by page..."
+        )
+
+        try:
+            result = await answer_pdf_question(
+                question=text,
+                pages=pages,
+            )
+
+            await send_long_message(
+                message,
+                result,
+            )
+
+        except Exception:
+            logger.exception(
+                "PDF question answering failed"
+            )
+
+            await message.answer(
+                "❌ I couldn't answer that question. "
+                "Please try again."
+            )
+
+        return
+
+    # --------------------------------------------------------
+    # 6. FALLBACK
+    # --------------------------------------------------------
+
+    await message.answer(
+        "I have your PDF loaded. You can ask something like:\n\n"
+        "• What is the main argument?\n"
+        "• Where is the methodology explained?\n"
+        "• What does the document say about X?\n"
+        "• summarize page 5\n"
+        "• translate page 5 to Sinhala\n"
+        "• translate page 10 to Tamil"
+    )
+
+
+# ============================================================
+# TELEGRAM MESSAGE LENGTH HANDLING
+# ============================================================
+
+async def send_long_message(
+    message: Message,
+    text: str,
+    chunk_size: int = 3900,
+):
+    """
+    Telegram messages have a practical character limit.
+    Split long Gemini responses into multiple messages.
+    """
+
+    if not text:
+        return
+
+    # Prefer splitting on newlines.
+    while len(text) > chunk_size:
+
+        split_at = text.rfind(
+            "\n",
+            0,
+            chunk_size,
+        )
+
+        if split_at < 1000:
+            split_at = chunk_size
+
+        chunk = text[:split_at]
+
+        await message.answer(chunk)
+
+        text = text[split_at:].lstrip()
+
+    if text:
+        await message.answer(text)
+
+
+# ============================================================
+# ERROR HANDLER
+# ============================================================
+
+@dp.errors()
+async def global_error_handler(event):
+    logger.exception(
+        "Unhandled Telegram error: %s",
+        event.exception,
+    )
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+async def main():
+    logger.info(
+        "Starting Telegram PDF/Gemini bot..."
+    )
+
+    logger.info(
+        "Gemini model: %s",
+        GEMINI_MODEL,
+    )
+
+    # Remove pending updates from before startup.
+    await bot.delete_webhook(
+        drop_pending_updates=True
+    )
+
+    await dp.start_polling(
+        bot,
+        allowed_updates=dp.resolve_used_update_types(),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Bot stopped.")
